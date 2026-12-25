@@ -1,0 +1,47 @@
+name: Windows build and installer
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      matrix:
+        warp: ['ON', 'OFF']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: ${{ matrix.warp == 'ON' && 'recursive' || 'false' }}
+
+      - name: Configure x64 MSVC
+        run: cmake -S . -B build -A x64 -DENABLE_WARP=${{ matrix.warp }} -DMSVC_USE_STATIC_CRT=ON
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+
+      - name: Stage executable
+        run: cmake --install build --config Release --prefix stage
+
+      - name: Compile installer and verify versions
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          & $iscc /Qp /DBuildDir=stage\bin setup.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = (Select-String '^CMAKE_PROJECT_VERSION:STATIC=' build/CMakeCache.txt).Line.Split('=')[1]
+          foreach ($name in 'win11-toggle-rounded-corners.exe', 'win11-toggle-rounded-corners-setup.exe') {
+            $info = (Get-Item "stage/bin/$name").VersionInfo
+            if ($info.ProductVersion.Trim() -ne $version -or $info.FileVersion.Trim() -ne $version) {
+              throw "Unexpected version for $name. Expected $version"
+            }
+          }

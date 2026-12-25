@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Regression coverage for the three Sourcery blockers on the MinGW path.
+# Check submodule setup, cross-compilation, installation and CLI behavior.
 set -euo pipefail
+export ENABLE_WARP=ON
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -129,8 +130,6 @@ else
 fi
 
 cmake --build "${build_dir}" --parallel
-# --prefix overrides the project’s set(CMAKE_INSTALL_PREFIX ...) so the test
-# can assert the install path without editing host-install layout.
 cmake --install "${build_dir}" --prefix "${install_prefix}"
 installed_exe="${install_prefix}/bin/win11-toggle-rounded-corners.exe"
 if [[ -f "${installed_exe}" ]] && file "${installed_exe}" | grep -q 'PE32+ executable'; then
@@ -153,12 +152,13 @@ stop_conflict_exit=$?
 wine_stop="$(wine "$installed_exe" --stop --verbose 2>&1)"
 stop_exit=$?
 set -e
-if echo "${wine_help}" | grep -q 'Win11 Toggle Rounded Corners v1.4' \
+version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build_dir/CMakeCache.txt")"
+if [[ -n "$version" && $wine_help == *"Win11 Toggle Rounded Corners v$version"* ]] \
   && echo "${wine_help}" | grep -q -- '--daemon' \
   && echo "$wine_help" | grep -q -- '--small' \
   && echo "$wine_help" | grep -q -- '--stop' \
   && [[ "${help_exit}" -eq 0 ]]; then
-  ok "Wine --help prints v1.4 banner with --daemon and exits 0"
+  ok "Wine --help prints v$version banner with --daemon and exits 0"
 else
   echo "${wine_help}" >&2
   die "Wine --help smoke failed (exit ${help_exit})"
@@ -183,18 +183,35 @@ else
   die "Wine --stop failed: $wine_stop"
 fi
 
-echo "== 5) CMAKE_INSTALL_PREFIX respects -D =="
+echo "== 5) Custom install prefix and WARP-free build =="
 prefix_probe="${root}/output/mingw-prefix-probe"
 rm -rf "${build_dir}" "${prefix_probe}"
 cmake -S "${root}" -B "${build_dir}" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="${root}/cmake/mingw-w64-x86_64.cmake" \
-  -DCMAKE_INSTALL_PREFIX="${prefix_probe}"
+  -DCMAKE_INSTALL_PREFIX="${prefix_probe}" -DENABLE_WARP=OFF
 cached_prefix="$(awk -F= '/^CMAKE_INSTALL_PREFIX:PATH=/{print $2; exit}' "${build_dir}/CMakeCache.txt")"
 if [[ "${cached_prefix}" == "${prefix_probe}" ]]; then
   ok "CMAKE_INSTALL_PREFIX from -D is preserved in the cache"
 else
   die "expected CMAKE_INSTALL_PREFIX=${prefix_probe}, got '${cached_prefix}'"
+fi
+
+cmake --build "$build_dir" --parallel
+cmake --install "$build_dir"
+minimal_exe="$prefix_probe/bin/win11-toggle-rounded-corners.exe"
+minimal_help="$(wine "$minimal_exe" --help 2>&1)"
+if [[ $minimal_help == *'--small'* && $minimal_help != *'--no-patching'* ]]; then
+  ok "WARP-free help lists only supported modes"
+else
+  die "Unexpected WARP-free help: $minimal_help"
+fi
+minimal_exit=0
+minimal_error="$(wine "$minimal_exe" --no-patching 2>&1)" || minimal_exit=$?
+if [[ $minimal_exit -eq 1 && $minimal_error == *'ENABLE_WARP=ON'* ]]; then
+  ok "WARP-free build rejects --no-patching"
+else
+  die "Unexpected WARP-free mode response: $minimal_error"
 fi
 
 echo

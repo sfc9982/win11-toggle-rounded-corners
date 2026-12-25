@@ -8,7 +8,7 @@ cd "$root"
 bash "${root}/scripts/lib/ensure-submodules.sh"
 
 cmake -S . -B cmake-build-mingw -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_BUILD_TYPE=Release -DENABLE_WARP="${ENABLE_WARP:-ON}" \
   -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake
 cmake --build cmake-build-mingw --parallel
 

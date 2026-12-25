@@ -7,13 +7,13 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 
-lock_dir="${root}/.git"
-if [[ ! -d "${lock_dir}" ]]; then
-  echo "error: ${root} is not a git checkout (.git missing)" >&2
-  exit 1
-fi
+case "${ENABLE_WARP:-ON}" in
+  OFF) exit 0 ;;
+  ON) ;;
+  *) echo "error: ENABLE_WARP must be ON or OFF" >&2; exit 1 ;;
+esac
 
-lock_file="${lock_dir}/submodule-update.lock"
+lock_file="$(git rev-parse --git-path submodule-update.lock)"
 exec 9>"${lock_file}"
 if ! flock -w 120 9; then
   echo "error: timed out waiting for submodule update lock (${lock_file})" >&2

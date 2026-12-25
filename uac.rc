@@ -1,8 +1,27 @@
-#include <winuser.h>
+#include <windows.h>
+#include "version.h"
 
-#define ID_MANIFEST 1
-#ifndef RT_MANIFEST
-#define RT_MANIFEST MAKEINTRESOURCE(24)
-#endif
+1 RT_MANIFEST "uac.manifest"
 
-ID_MANIFEST RT_MANIFEST "uac.manifest"
+1 VERSIONINFO
+ FILEVERSION APP_VERSION_NUMBERS
+ PRODUCTVERSION APP_VERSION_NUMBERS
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Win11 Toggle Rounded Corners"
+            VALUE "FileVersion", APP_VERSION
+            VALUE "OriginalFilename", "win11-toggle-rounded-corners.exe"
+            VALUE "ProductName", "Win11 Toggle Rounded Corners"
+            VALUE "ProductVersion", APP_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,17 +1,12 @@
 #include <algorithm>
-#include <array>
 #include <chrono>
-#include <cinttypes>
-#include <concepts>
-#include <cstdio>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <format>
-#include <functional>
 #include <iostream>
-#include <memory>
-#include <optional>
-#include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -21,98 +16,72 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
-#include "Zydis/Zydis.h"
-#include "llvm_56379_workaround.hpp"
+#include "version.h"
+#ifdef ENABLE_WARP
+#include "warp.hpp"
+#endif
 
-struct Option {
-  std::wstring_view name{};
-  std::wstring_view desc{};
-  bool value{};
+namespace {
+enum class CornerMode { Toggle, Disabled, Small, Default };
+
+struct Options {
+  CornerMode mode = CornerMode::Toggle;
+  bool daemon = false;
+  bool stop = false;
+  bool warp = false;
+  bool help = false;
+  bool verbose = false;
 };
 
-namespace oberrich::detail {
-using namespace std::string_view_literals;
-static constexpr Option help_option{L"help"sv, L"Shows all available options."sv};
+Options parse_options(int argc, char **argv) {
+  Options options;
+  bool disable = false;
+  bool use_small = false;
+  bool enable = false;
+  struct Flag {
+    std::string_view name;
+    std::string_view description;
+    bool &selected;
+  };
+  Flag const flags[]{
+      {"help", "Show all available options.", options.help},
+#ifdef ENABLE_WARP
+      {"no-patching", "Use the WARP method explicitly. Incompatible with --small.", options.warp},
+#endif
+      {"verbose", "Enable verbose output.", options.verbose},
+      {"disable", "Disable rounded corners. Takes precedence over --small and --enable.", disable},
+      {"small", "Use small rounded corners. Takes precedence over --enable.", use_small},
+      {"enable", "Restore default rounded corners.", enable},
+      {"daemon", "Re-apply after DWM restarts. Defaults to --disable.", options.daemon},
+      {"stop", "Stop this session's daemon without changing corner style.", options.stop},
+  };
 
-static bool verbose_enabled{};
-}  // namespace oberrich::detail
-
-inline void set_verbose(bool enabled) noexcept { oberrich::detail::verbose_enabled = enabled; }
-
-inline bool get_verbose() noexcept { return oberrich::detail::verbose_enabled; }
-
-inline void verbose(auto &&...args) {
-  if (get_verbose()) (std::cout << ... << std::forward<decltype(args)>(args));
-}
-
-template <std::size_t N>
-struct ProgramOptions {
-  explicit ProgramOptions(auto &&...opts)
-      : argc{0},
-        argv{CommandLineToArgvW(GetCommandLineW(), &argc)},
-        command{argv && argc > 0 ? argv[0] : L""},
-        program_name{command.substr(std::size(command) - std::ranges::distance(command | std::views::reverse |
-                                                                               std::views::take_while([](auto const c) constexpr noexcept {
-                                                                                 return c != L'/' && c != L'\\';
-                                                                               })))},
-        options{std::array{oberrich::detail::help_option, std::forward<decltype(opts)>(opts)...}} {
-    using namespace std::string_view_literals;
-
-    if (!argv) throw std::runtime_error("Failed to parse command line.");
-
-    constexpr auto trim_and_wrap = [](std::wstring_view str) constexpr noexcept {
-      constexpr auto is_dash = [](auto const c) constexpr noexcept { return c == L'-'; };
-      return static_cast<std::wstring_view>(str | std::views::drop_while(is_dash));
-    };
-
-    for (auto const arg : std::span{argv + 1, argv + argc} | std::views::transform(trim_and_wrap)) {
-      for (auto &option : options) {
-        if (option.name == arg) option.value = true;
-      }
+  for (int i = 1; i < argc; ++i) {
+    std::string_view arg = argv[i];
+    while (arg.starts_with('-')) arg.remove_prefix(1);
+#ifndef ENABLE_WARP
+    if (arg == "no-patching") throw std::invalid_argument("--no-patching requires a build with ENABLE_WARP=ON");
+#endif
+    for (auto const &flag : flags) {
+      if (flag.name == arg) flag.selected = true;
     }
-
-    constexpr std::wstring_view program_name_friendly{L"Win11 Toggle Rounded Corners"sv};
-    constexpr std::wstring_view version{L"v1.4"sv};
-    constexpr std::wstring_view license{L"MIT License"};
-    constexpr std::wstring_view copyright_year{L"2024"sv};
-    constexpr std::wstring_view author{L"oberrich, sfc9982"sv};
-
-    std::wcout << std::format(L"{} {}\nCopyright (C) {} {}, {}\n\n"sv, program_name_friendly, version, copyright_year, author, license);
-
-    if (std::as_const(*this)[L"help"sv].value) print_help();
   }
-
-  ProgramOptions(ProgramOptions const &) = delete;
-  ProgramOptions &operator=(ProgramOptions const &) = delete;
-
-  ~ProgramOptions() {
-    if (argv) LocalFree(argv);
+  if (options.help) {
+    std::string_view program = argv[0];
+    std::cout << program.substr(program.find_last_of("/\\") + 1) << " [options]\nOptions:\n";
+    for (auto const &flag : flags) std::cout << std::format("  --{:<20}: {}\n", flag.name, flag.description);
+    return options;
   }
+  if (options.stop && (options.daemon || options.warp || disable || use_small || enable))
+    throw std::invalid_argument("--stop can only be combined with --verbose");
+  if (options.warp && use_small) throw std::invalid_argument("--small cannot be combined with --no-patching");
 
-  template <typename ValT>
-  [[nodiscard]] constexpr std::optional<std::reference_wrapper<ValT>> get(std::wstring_view name) const {
-    if (auto result = std::ranges::find_if(options, [name](auto const &option) constexpr noexcept { return option.name == name; });
-        result != std::end(options))
-      return {*result};
-    return {};
-  }
-
-  constexpr Option &operator[](std::wstring_view name) { return get<Option>(name).value().get(); }
-  constexpr Option const &operator[](std::wstring_view name) const { return get<Option const>(name).value().get(); }
-
-  void print_help() const {
-    using namespace std::string_view_literals;
-    std::wcout << std::format(L"{} [options]\nOptions:\n"sv, program_name);
-    for (auto const &option : options) std::wcout << std::format(L"  --{: <20}: {}\n"sv, option.name, option.desc);
-    std::wcout << L'\n';
-  }
-
-  int argc{};
-  LPWSTR *argv{};
-  std::wstring_view command;
-  std::wstring_view program_name;
-  std::array<Option, N> options;
-};
+  if (disable) options.mode = CornerMode::Disabled;
+  else if (use_small) options.mode = CornerMode::Small;
+  else if (enable) options.mode = CornerMode::Default;
+  else if (options.daemon) options.mode = CornerMode::Disabled;
+  return options;
+}
 
 struct HandleGuard {
   HANDLE handle{nullptr};
@@ -154,162 +123,6 @@ struct ModuleGuard {
   [[nodiscard]] HMODULE get() const noexcept { return module; }
   explicit operator bool() const noexcept { return module != nullptr; }
 };
-
-template <typename... Options>
-ProgramOptions(Options...) -> ProgramOptions<sizeof...(Options) + 1>;
-
-namespace detail {
-static inline bool assert_status(ZyanStatus status, std::source_location const location = std::source_location::current()) {
-  if (ZYAN_FAILED(status))
-    throw std::runtime_error(std::format("{}({}): assertion failed with status {:#x}", location.file_name(), location.line(), status));
-  return ZYAN_SUCCESS(status);
-}
-}  // namespace detail
-
-enum struct DecoderStatus : bool { kDone = false, kNext = true };
-
-struct Instruction : ZydisDecodedInstruction {
-  DecoderStatus follow() {
-    if (auto target = calc_abs())
-      address = target - length;
-    else
-      detail::assert_status(ZYAN_STATUS_INVALID_ARGUMENT);
-    return DecoderStatus::kNext;
-  }
-
-  ZyanU64 calc_abs(std::size_t n = 0u) {
-    if (n >= ZYDIS_MAX_OPERAND_COUNT_VISIBLE) detail::assert_status(ZYAN_STATUS_INVALID_ARGUMENT);
-
-    ZyanU64 absolute{};
-    detail::assert_status(ZydisCalcAbsoluteAddress(this, &operands[n], address, &absolute));
-    return absolute;
-  };
-
-  ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-  ZyanU64 address;
-};
-
-template <typename T>
-concept DecoderCallback = std::invocable<T, Instruction &> && std::convertible_to<std::invoke_result_t<T, Instruction &>, DecoderStatus>;
-
-struct Decoder : ZydisDecoder {
-  Decoder()
-      : ZydisDecoder_() {
-    detail::assert_status(ZydisDecoderInit(this, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64));
-  }
-
-  static ZyanStatus ZydisDecoderDecodeFull(ZydisDecoder const *decoder, void const *buffer, ZyanUSize length,
-                                           ZydisDecodedInstruction *instruction, ZydisDecodedOperand *operands) {
-    if (!decoder || !instruction || !operands) {
-      return ZYAN_STATUS_INVALID_ARGUMENT;
-    }
-
-    if (!buffer || !length) {
-      return ZYDIS_STATUS_NO_MORE_DATA;
-    }
-
-    if (decoder->decoder_mode[ZYDIS_DECODER_MODE_MINIMAL]) {
-      return ZYAN_STATUS_MISSING_DEPENDENCY;
-    }
-
-    ZydisDecoderContext context;
-    ZYAN_CHECK(ZydisDecoderDecodeInstruction(decoder, &context, buffer, length, instruction));
-
-    ZyanU8 const count = instruction->operand_count_visible;
-
-    if (!count) {
-      return ZYAN_STATUS_SUCCESS;
-    }
-
-    return ZydisDecoderDecodeOperands(decoder, &context, instruction, operands, count);
-  }
-
-  void disassemble(ZyanU64 address, DecoderCallback auto &&callback) {
-    Instruction instrn{};
-    instrn.address = address;
-
-    while (detail::assert_status(
-        Decoder::ZydisDecoderDecodeFull(this, reinterpret_cast<ZyanU8 const *>(instrn.address), 32, &instrn, instrn.operands))) {
-      if (callback(instrn) == DecoderStatus::kDone) return;
-
-      instrn.address += instrn.length;
-    }
-  }
-};
-
-struct Formatter : ZydisFormatter {
-  Formatter()
-      : ZydisFormatter_() {
-    detail::assert_status(ZydisFormatterInit(this, ZYDIS_FORMATTER_STYLE_INTEL));
-    detail::assert_status(ZydisFormatterSetProperty(this, ZYDIS_FORMATTER_PROP_IMM_SIGNEDNESS, ZYDIS_SIGNEDNESS_AUTO));
-  }
-
-  std::string_view operator()(ZydisInstructionCategory const category) const noexcept { return {ZydisCategoryGetString(category)}; }
-  std::string_view operator()(ZydisRegister const register_) const noexcept { return {ZydisRegisterGetString(register_)}; }
-  std::string_view operator()(ZydisMnemonic const mnemonic) const noexcept { return {ZydisMnemonicGetString(mnemonic)}; }
-  std::string_view operator()(ZydisISASet const isa_set) const noexcept { return {ZydisISASetGetString(isa_set)}; }
-  std::string_view operator()(ZydisISAExt const isa_ext) const noexcept { return {ZydisISAExtGetString(isa_ext)}; }
-
-  std::string operator()(ZydisDecodedInstruction const &instrn, ZydisDecodedOperand const *operands, ZyanU64 const address) const {
-    static auto constexpr kMaxChars = 256;
-    auto buffer = std::make_unique<char[]>(kMaxChars);
-    ZydisFormatterFormatInstruction(this, &instrn, operands, instrn.operand_count_visible, buffer.get(), kMaxChars, address, ZYAN_NULL);
-    return std::format("  {:#x}: {}", address, buffer.get());
-  }
-
-  std::string operator()(Instruction const &instrn) const { return (*this)(instrn, instrn.operands, instrn.address); }
-};
-
-struct desktop_manager_proto {
-  [[maybe_unused]] void *unknown0[3];
-  [[maybe_unused]] uint8_t unknown1[2];
-  [[maybe_unused]] bool rounded_shadow_enabled;
-  bool enable_sharp_corners;
-  [[maybe_unused]] bool enable_rounded_corners;
-};
-
-static_assert(offsetof(desktop_manager_proto, enable_rounded_corners) == 0x1C, "alignment issues (wrong arch)");
-
-std::optional<std::ptrdiff_t> locate_udwm_desktop_manager() {
-  ModuleGuard udwm_dll{LoadLibraryExW(L"udwm.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBRARY_SEARCH_SYSTEM32)};
-  if (!udwm_dll) return {};
-
-  auto const dwm_client_startup = reinterpret_cast<uint64_t>(GetProcAddress(udwm_dll.get(), MAKEINTRESOURCE(101)));
-  if (!dwm_client_startup) return {};
-
-  struct DynamicData {
-    ZyanU64 instance{};
-    bool found_create{};
-  };
-  DynamicData dyn_data{};
-
-  Formatter formatter{};
-  Decoder decoder{};
-  decoder.disassemble(dwm_client_startup, [&formatter, &dyn_data](Instruction &instrn) -> DecoderStatus {
-    if (instrn.mnemonic == ZYDIS_MNEMONIC_RET) throw std::out_of_range("Failed to disasm: Reached end of function");
-
-    verbose(formatter(instrn), '\n');
-
-    if (!dyn_data.found_create && instrn.mnemonic == ZYDIS_MNEMONIC_CALL) {
-      dyn_data.found_create = true;
-      return instrn.follow();
-    }
-
-    if (auto const &op0 = instrn.operands[0];
-        instrn.mnemonic == ZYDIS_MNEMONIC_MOV && op0.type == ZYDIS_OPERAND_TYPE_MEMORY && op0.mem.segment == ZYDIS_REGISTER_DS) {
-      dyn_data.instance = instrn.calc_abs();
-      return DecoderStatus::kDone;
-    }
-
-    return DecoderStatus::kNext;
-  });
-
-  if (!dyn_data.instance || !dyn_data.found_create) return {};
-
-  return static_cast<std::ptrdiff_t>(dyn_data.instance - reinterpret_cast<ZyanU64>(udwm_dll.get()));
-}
-
-enum class CornerMode { Toggle, Disabled, Small, Default };
 
 struct TransientError : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -430,13 +243,12 @@ float target_radius(CornerMode mode, float original) {
   return original;
 }
 
-void set_radii(HANDLE process, uintptr_t base, CornerMode mode) {
-  ModuleGuard module{LoadLibraryExW(L"udwm.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBRARY_SEARCH_SYSTEM32)};
-  if (!module) win_error("Failed to map udwm.dll locally");
+void set_radii(HANDLE process, uintptr_t base, HMODULE module, Options const &options) {
+  auto mode = options.mode;
   std::vector<Radius> radii;
-  for (auto &original : rounding_section(module.get())) {
+  for (auto &original : rounding_section(module)) {
     if (original != small_radius && original != 8.f) continue;
-    auto offset = reinterpret_cast<uintptr_t>(&original) - reinterpret_cast<uintptr_t>(module.get());
+    auto offset = reinterpret_cast<uintptr_t>(&original) - reinterpret_cast<uintptr_t>(module);
     auto address = reinterpret_cast<float *>(base + offset);
     auto previous = read_value(process, address);
     if (previous != original && previous != disabled_radius && previous != small_radius)
@@ -456,7 +268,7 @@ void set_radii(HANDLE process, uintptr_t base, CornerMode mode) {
     for (auto const &radius : radii) {
       auto value = target_radius(mode, radius.original);
       if (value == radius.previous) continue;
-      verbose(std::format("Writing {} to border radius {:#x}\n", value, reinterpret_cast<uintptr_t>(radius.address)));
+      if (options.verbose) std::cout << std::format("Writing {} to border radius {:#x}\n", value, reinterpret_cast<uintptr_t>(radius.address));
       WritableRadius writable(process, radius.address);
       changed.push_back(radius);
       write_value(process, radius.address, value);
@@ -476,15 +288,17 @@ void set_radii(HANDLE process, uintptr_t base, CornerMode mode) {
   }
 }
 
-void set_warp(HANDLE process, uintptr_t base, CornerMode mode) {
-  auto rva = locate_udwm_desktop_manager();
-  if (!rva) throw std::runtime_error("Failed to locate g_pdmInstance RVA inside udwm.dll.");
-  auto manager = read_value(process, reinterpret_cast<desktop_manager_proto *const *>(base + *rva));
+#ifdef ENABLE_WARP
+void set_warp(HANDLE process, uintptr_t base, HMODULE module, Options const &options) {
+  auto mode = options.mode;
+  auto rva = locate_udwm_desktop_manager(module, options.verbose);
+  auto manager = read_value(process, reinterpret_cast<desktop_manager_proto *const *>(base + rva));
   if (!manager) throw TransientError("DWM desktop manager is not ready");
   auto sharp = &manager->enable_sharp_corners;
   bool disabled = mode == CornerMode::Toggle ? !read_value(process, sharp) : mode == CornerMode::Disabled;
   write_value(process, sharp, disabled);
 }
+#endif
 
 class SessionMutex {
   HandleGuard mutex;
@@ -506,14 +320,14 @@ class SessionMutex {
   }
 };
 
-HandleGuard apply_rounded_corners(CornerMode mode, bool no_patching, bool daemon) {
+HandleGuard apply_rounded_corners(Options const &options) {
   using namespace std::chrono_literals;
   auto deadline = std::chrono::steady_clock::now() + 5s;
   DWORD pid{};
   do {
     auto window = FindWindowA("Dwm", nullptr);
     if (window && GetWindowThreadProcessId(window, &pid) && pid) break;
-    if (daemon || std::chrono::steady_clock::now() >= deadline) throw TransientError("Failed to find dwm process.");
+    if (options.daemon || std::chrono::steady_clock::now() >= deadline) throw TransientError("Failed to find dwm process.");
     std::this_thread::sleep_for(250ms);
   } while (true);
 
@@ -521,16 +335,23 @@ HandleGuard apply_rounded_corners(CornerMode mode, bool no_patching, bool daemon
   SessionMutex update(L"Local\\Win11ToggleRoundedCorners.Apply");
   if (!update.acquire(5000)) throw TransientError("Timed out waiting for another corner update");
   DWORD access = PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE;
-  if (daemon) access |= SYNCHRONIZE;
+  if (options.daemon) access |= SYNCHRONIZE;
   HandleGuard process{OpenProcess(access, FALSE, pid)};
   if (!process) win_error("Failed to open dwm.exe process");
-  verbose(std::format("Found dwm.exe process, pid: {}.\n", pid));
+  if (options.verbose) std::cout << std::format("Found dwm.exe process, pid: {}.\n", pid);
   try {
     auto base = find_module_base(pid);
-    if (no_patching) set_warp(process.get(), base, mode);
-    else set_radii(process.get(), base, mode);
+    ModuleGuard module{LoadLibraryExW(L"udwm.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBRARY_SEARCH_SYSTEM32)};
+    if (!module) win_error("Failed to map udwm.dll locally");
+#ifdef ENABLE_WARP
+    if (options.warp) {
+      set_warp(process.get(), base, module.get(), options);
+      return process;
+    }
+#endif
+    set_radii(process.get(), base, module.get(), options);
   } catch (std::exception const &) {
-    if (daemon && WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0)
+    if (options.daemon && WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0)
       throw TransientError("DWM exited while applying the preference");
     throw;
   }
@@ -538,16 +359,16 @@ HandleGuard apply_rounded_corners(CornerMode mode, bool no_patching, bool daemon
 }
 
 // Serialize commands, including the interval between stopping one mode and publishing its replacement.
-bool start_or_stop(SessionMutex &owner, HandleGuard &stop, HandleGuard &mode_marker, CornerMode mode, bool warp, bool stopping) {
+bool start_or_stop(SessionMutex &owner, HandleGuard &stop, HandleGuard &mode_marker, Options const &options) {
   SessionMutex command(L"Local\\Win11ToggleRoundedCorners.Command");
   if (!command.acquire(15000)) throw std::runtime_error("Timed out waiting for another daemon command");
   // Setup can also signal an installed daemon in another logged-in session.
   DWORD session{};
   if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) win_error("Failed to identify session");
   auto stop_name = std::format(L"Global\\Win11ToggleRoundedCorners.Stop.{}", session);
-  auto marker = std::format(L"Local\\Win11ToggleRoundedCorners.Mode.{}.{}", static_cast<int>(mode), warp);
+  auto marker = std::format(L"Local\\Win11ToggleRoundedCorners.Mode.{}.{}", static_cast<int>(options.mode), options.warp);
   if (!owner.acquire(0)) {
-    if (!stopping) {
+    if (!options.stop) {
       HandleGuard same_mode{OpenEventW(SYNCHRONIZE, FALSE, marker.c_str())};
       if (same_mode) return false;
       if (GetLastError() != ERROR_FILE_NOT_FOUND) win_error("Failed to query daemon mode");
@@ -560,7 +381,7 @@ bool start_or_stop(SessionMutex &owner, HandleGuard &stop, HandleGuard &mode_mar
     }
     if (!owner.acquire(10000)) throw std::runtime_error("Timed out stopping daemon");
   }
-  if (stopping) return false;
+  if (options.stop) return false;
   stop.reset(CreateEventW(nullptr, TRUE, FALSE, stop_name.c_str()));
   if (!stop || !ResetEvent(stop.get())) win_error("Failed to initialize daemon stop event");
   mode_marker.reset(CreateEventW(nullptr, TRUE, FALSE, marker.c_str()));
@@ -568,22 +389,22 @@ bool start_or_stop(SessionMutex &owner, HandleGuard &stop, HandleGuard &mode_mar
   return true;
 }
 
-void run_daemon(CornerMode mode, bool warp, HANDLE stop) {
+void run_daemon(Options const &options, HANDLE stop) {
   DWORD delay = 1000;
   for (;;) {
     HandleGuard process;
     try {
-      process = apply_rounded_corners(mode, warp, true);
+      process = apply_rounded_corners(options);
     } catch (TransientError const &error) {
       std::cerr << error.what() << " Retrying in " << delay / 1000 << "s.\n";
       auto result = WaitForSingleObject(stop, delay);
       if (result == WAIT_OBJECT_0) return;
       if (result != WAIT_TIMEOUT) win_error("Failed to wait during daemon retry");
-      delay = (std::min)(delay * 2, 15000UL);
+      delay = std::min(delay * 2, 15000UL);
       continue;
     }
     delay = 1000;
-    verbose("Daemon mode: waiting for dwm.exe to restart...\n");
+    if (options.verbose) std::cout << "Daemon mode: waiting for dwm.exe to restart...\n";
     HANDLE handles[]{stop, process.get()};
     auto result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
     if (result == WAIT_OBJECT_0) return;
@@ -591,38 +412,20 @@ void run_daemon(CornerMode mode, bool warp, HANDLE stop) {
   }
 }
 
-int main() try {
-  using namespace std::string_view_literals;
-  ProgramOptions const options{
-      Option{L"no-patching"sv, L"Use the WARP method explicitly. Incompatible with --small."sv},
-      Option{L"verbose"sv, L"Enable verbose output."sv},
-      Option{L"disable"sv, L"Disable rounded corners. Takes precedence over --small and --enable."sv},
-      Option{L"small"sv, L"Use small rounded corners. Takes precedence over --enable."sv},
-      Option{L"enable"sv, L"Restore default rounded corners."sv},
-      Option{L"daemon"sv, L"Re-apply after DWM restarts. Defaults to --disable."sv},
-      Option{L"stop"sv, L"Stop this session's daemon without changing corner style."sv}};
-  if (options[L"help"sv].value) return 0;
-  set_verbose(options[L"verbose"sv].value);
-  bool daemon = options[L"daemon"sv].value;
-  bool stopping = options[L"stop"sv].value;
-  bool warp = options[L"no-patching"sv].value;
-  CornerMode mode = CornerMode::Toggle;
-  if (options[L"disable"sv].value) mode = CornerMode::Disabled;
-  else if (options[L"small"sv].value) mode = CornerMode::Small;
-  else if (options[L"enable"sv].value) mode = CornerMode::Default;
-  else if (daemon) mode = CornerMode::Disabled;
+}  // namespace
 
-  if (stopping && (daemon || warp || mode != CornerMode::Toggle))
-    throw std::invalid_argument("--stop can only be combined with --verbose");
-  if (warp && options[L"small"sv].value) throw std::invalid_argument("--small cannot be combined with --no-patching");
-
-  if (!stopping) enable_debug_privilege();
-  if (daemon || stopping) {
+int main(int argc, char **argv) try {
+  std::cout << "Win11 Toggle Rounded Corners v" APP_VERSION "\nCopyright (C) 2024 oberrich, sfc9982, MIT License\n\n";
+  auto const options = parse_options(argc, argv);
+  if (options.help) return 0;
+  if (!options.stop) enable_debug_privilege();
+  if (options.daemon || options.stop) {
     SessionMutex owner(L"Local\\Win11ToggleRoundedCorners.Owner");
     HandleGuard stop, mode_marker;
-    if (start_or_stop(owner, stop, mode_marker, mode, warp, stopping)) run_daemon(mode, warp, stop.get());
+    if (start_or_stop(owner, stop, mode_marker, options))
+      run_daemon(options, stop.get());
   } else {
-    apply_rounded_corners(mode, warp, false);
+    apply_rounded_corners(options);
     std::cout << "Rounded corner preference applied.\n";
   }
   return 0;
