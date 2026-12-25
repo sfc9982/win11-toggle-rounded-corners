@@ -87,6 +87,12 @@ list(APPEND SOURCE_FILES ${CMAKE_CURRENT_SOURCE_DIR}/uac.rc)
 #message("SOURCE_FILES: ${SOURCE_FILES}")
 
 add_executable(${TARGET_NAME} ${SOURCE_FILES})
+if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Recent MinGW GCC appends default-manifest.o even when uac.rc supplies resource 1.
+    set(manifest_filter "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mingw-manifest.ld")
+    target_link_options(${TARGET_NAME} PRIVATE "-Wl,-T,${manifest_filter}")
+    set_property(TARGET ${TARGET_NAME} APPEND PROPERTY LINK_DEPENDS "${manifest_filter}")
+endif()
 target_link_libraries(${TARGET_NAME} PRIVATE "Zydis")
 #target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 

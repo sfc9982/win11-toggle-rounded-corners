@@ -146,9 +146,17 @@ wine_help="$(wine "${installed_exe}" --help 2>&1)"
 help_exit=$?
 wine_disable="$(wine "${installed_exe}" --disable 2>&1)"
 disable_exit=$?
+wine_conflict="$(wine "$installed_exe" --small --no-patching 2>&1)"
+conflict_exit=$?
+wine_stop_conflict="$(wine "$installed_exe" --stop --daemon 2>&1)"
+stop_conflict_exit=$?
+wine_stop="$(wine "$installed_exe" --stop --verbose 2>&1)"
+stop_exit=$?
 set -e
 if echo "${wine_help}" | grep -q 'Win11 Toggle Rounded Corners v1.4' \
   && echo "${wine_help}" | grep -q -- '--daemon' \
+  && echo "$wine_help" | grep -q -- '--small' \
+  && echo "$wine_help" | grep -q -- '--stop' \
   && [[ "${help_exit}" -eq 0 ]]; then
   ok "Wine --help prints v1.4 banner with --daemon and exits 0"
 else
@@ -161,6 +169,18 @@ if echo "${wine_disable}" | grep -q 'Failed to find dwm process' \
 else
   echo "${wine_disable}" >&2
   die "Wine --disable smoke failed (exit ${disable_exit})"
+fi
+
+if [[ $conflict_exit -eq 1 && $wine_conflict == *'--small cannot be combined with --no-patching'* \
+   && $stop_conflict_exit -eq 1 && $wine_stop_conflict == *'--stop can only be combined with --verbose'* ]]; then
+  ok "Incompatible options fail before accessing DWM"
+else
+  die "Unexpected conflict handling: $wine_conflict / $wine_stop_conflict"
+fi
+if [[ $stop_exit -eq 0 ]]; then
+  ok "Stopping an absent daemon succeeds"
+else
+  die "Wine --stop failed: $wine_stop"
 fi
 
 echo "== 5) CMAKE_INSTALL_PREFIX respects -D =="

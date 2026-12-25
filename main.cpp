@@ -1,18 +1,22 @@
-#include <array>
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cinttypes>
 #include <concepts>
-#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <format>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -234,7 +238,7 @@ struct Decoder : ZydisDecoder {
 };
 
 struct Formatter : ZydisFormatter {
-  Formatter() noexcept
+  Formatter()
       : ZydisFormatter_() {
     detail::assert_status(ZydisFormatterInit(this, ZYDIS_FORMATTER_STYLE_INTEL));
     detail::assert_status(ZydisFormatterSetProperty(this, ZYDIS_FORMATTER_PROP_IMM_SIGNEDNESS, ZYDIS_SIGNEDNESS_AUTO));
@@ -267,7 +271,7 @@ struct desktop_manager_proto {
 static_assert(offsetof(desktop_manager_proto, enable_rounded_corners) == 0x1C, "alignment issues (wrong arch)");
 
 std::optional<std::ptrdiff_t> locate_udwm_desktop_manager() {
-  ModuleGuard udwm_dll{LoadLibraryExA("udwm.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES)};
+  ModuleGuard udwm_dll{LoadLibraryExW(L"udwm.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBRARY_SEARCH_SYSTEM32)};
   if (!udwm_dll) return {};
 
   auto const dwm_client_startup = reinterpret_cast<uint64_t>(GetProcAddress(udwm_dll.get(), MAKEINTRESOURCE(101)));
@@ -305,221 +309,324 @@ std::optional<std::ptrdiff_t> locate_udwm_desktop_manager() {
   return static_cast<std::ptrdiff_t>(dyn_data.instance - reinterpret_cast<ZyanU64>(udwm_dll.get()));
 }
 
-IMAGE_NT_HEADERS64 *image_nt_headers(void *base) {
-  if (!base) return nullptr;
+enum class CornerMode { Toggle, Disabled, Small, Default };
 
-  auto const dos_header = static_cast<IMAGE_DOS_HEADER *>(base);
-  if (dos_header->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+struct TransientError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 
-  auto nt_headers = reinterpret_cast<IMAGE_NT_HEADERS64 *>(static_cast<std::uint8_t *>(base) + dos_header->e_lfanew);
-  if (nt_headers->Signature != IMAGE_NT_SIGNATURE) return nullptr;
-
-  return nt_headers;
+[[noreturn]] void win_error(std::string_view operation, DWORD code = GetLastError()) {
+  auto message = std::format("{} ({}): {}", operation, code, std::system_category().message(code));
+  if (code == ERROR_PARTIAL_COPY || code == ERROR_BAD_LENGTH || code == ERROR_INVALID_PARAMETER || code == ERROR_NOT_READY)
+    throw TransientError(message);
+  throw std::runtime_error(message);
 }
 
-template <typename T = uint8_t>
-std::span<T> get_section(void *base, std::string_view name) {
-  auto const nt_hdrs = image_nt_headers(base);
+std::span<float> rounding_section(HMODULE module) {
+  auto base = reinterpret_cast<std::byte *>(module);
+  auto dos = reinterpret_cast<IMAGE_DOS_HEADER const *>(base);
+  MEMORY_BASIC_INFORMATION headers{};
+  if (!VirtualQuery(base, &headers, sizeof(headers))) win_error("Failed to query udwm.dll headers");
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(*dos)) ||
+      static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > headers.RegionSize)
+    throw std::runtime_error("Invalid udwm.dll DOS header");
 
-  for (auto sec_header = IMAGE_FIRST_SECTION(nt_hdrs); sec_header < IMAGE_FIRST_SECTION(nt_hdrs) + nt_hdrs->FileHeader.NumberOfSections;
-       sec_header++) {
-    if (name == reinterpret_cast<char const *>(sec_header->Name)) {
-      return {reinterpret_cast<T *>(static_cast<uint8_t *>(base) + sec_header->VirtualAddress), sec_header->Misc.VirtualSize / sizeof(T)};
-    }
+  auto nt = reinterpret_cast<IMAGE_NT_HEADERS64 const *>(base + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+      nt->FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64) ||
+      dos->e_lfanew + sizeof(*nt) + nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) > headers.RegionSize)
+    throw std::runtime_error("Invalid udwm.dll PE headers");
+
+  auto sections = reinterpret_cast<IMAGE_SECTION_HEADER const *>(nt + 1);
+  for (auto const &section : std::span(sections, nt->FileHeader.NumberOfSections)) {
+    if (std::memcmp(section.Name, ".rdata\0", IMAGE_SIZEOF_SHORT_NAME) != 0) continue;
+    auto const size = nt->OptionalHeader.SizeOfImage;
+    if (section.VirtualAddress >= size || section.Misc.VirtualSize > size - section.VirtualAddress ||
+        section.VirtualAddress % alignof(float) != 0)
+      throw std::runtime_error("Invalid udwm.dll .rdata bounds");
+    return {reinterpret_cast<float *>(base + section.VirtualAddress), section.Misc.VirtualSize / sizeof(float)};
   }
-  return {};
+  throw std::runtime_error("Missing udwm.dll .rdata section");
 }
 
-std::optional<uint64_t> find_module_base(DWORD pid, std::string_view module_name) noexcept {
-  auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-  if (snapshot != INVALID_HANDLE_VALUE) {
-    auto entry = MODULEENTRY32{.dwSize = sizeof(MODULEENTRY32)};
-
-    if (Module32First(snapshot, &entry)) {
-      do {
-        if (module_name == entry.szModule) {
-          CloseHandle(snapshot);
-          return reinterpret_cast<uint64_t>(entry.modBaseAddr);
-        }
-      } while (Module32Next(snapshot, &entry));
-    }
+uintptr_t find_module_base(DWORD pid) {
+  HandleGuard snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)};
+  if (!snapshot) win_error("Failed to snapshot DWM modules");
+  MODULEENTRY32W entry{.dwSize = sizeof(MODULEENTRY32W)};
+  if (!Module32FirstW(snapshot.get(), &entry)) {
+    if (GetLastError() == ERROR_NO_MORE_FILES) throw TransientError("DWM modules are not ready");
+    win_error("Failed to enumerate DWM modules");
   }
-  CloseHandle(snapshot);
-  return {};
+  do {
+    if (_wcsicmp(entry.szModule, L"udwm.dll") == 0) return reinterpret_cast<uintptr_t>(entry.modBaseAddr);
+  } while (Module32NextW(snapshot.get(), &entry));
+  if (GetLastError() != ERROR_NO_MORE_FILES) win_error("Failed to enumerate DWM modules");
+  throw TransientError("Failed to find udwm.dll module inside dwm.exe process!");
 }
 
-bool enable_privilege(LPCTSTR name) noexcept {
+void enable_debug_privilege() {
   TOKEN_PRIVILEGES privilege{};
   privilege.PrivilegeCount = 1;
   privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  if (!LookupPrivilegeValue(nullptr, SE_DEBUG_NAME, &privilege.Privileges[0].Luid)) win_error("LookupPrivilegeValue");
+  HANDLE raw{};
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &raw)) win_error("OpenProcessToken");
+  HandleGuard token{raw};
+  if (!AdjustTokenPrivileges(token.get(), FALSE, &privilege, 0, nullptr, nullptr) || GetLastError() == ERROR_NOT_ALL_ASSIGNED)
+    win_error("Failed to enable SeDebugPrivilege. Run as administrator");
+}
 
-  if (!LookupPrivilegeValue(nullptr, name, &privilege.Privileges[0].Luid)) return false;
+template <typename T>
+T read_value(HANDLE process, T const *ptr) {
+  T value{};
+  SIZE_T bytes{};
+  if (!ReadProcessMemory(process, ptr, &value, sizeof(value), &bytes)) win_error("Failed to read DWM value");
+  if (bytes != sizeof(value)) throw TransientError("Incomplete DWM read");
+  return value;
+}
 
-  HANDLE token{};
-  if (!OpenProcessToken(reinterpret_cast<HANDLE>(-1), TOKEN_ADJUST_PRIVILEGES, &token)) return false;
+template <typename T>
+void write_value(HANDLE process, T *ptr, T value) {
+  SIZE_T bytes{};
+  if (!WriteProcessMemory(process, ptr, &value, sizeof(value), &bytes)) win_error("Failed to write DWM value");
+  if (bytes != sizeof(value)) throw TransientError("Incomplete DWM write");
+}
 
-  if (!AdjustTokenPrivileges(token, FALSE, &privilege, sizeof(privilege), nullptr, nullptr)) {
-    CloseHandle(token);
-    return false;
+class WritableRadius {
+  HANDLE process;
+  float *address;
+  DWORD original{};
+
+ public:
+  WritableRadius(HANDLE process, float *address) : process(process), address(address) {
+    if (!VirtualProtectEx(process, address, sizeof(float), PAGE_READWRITE, &original)) win_error("Failed to unprotect radius");
+  }
+  WritableRadius(WritableRadius const &) = delete;
+  WritableRadius &operator=(WritableRadius const &) = delete;
+  void restore() {
+    DWORD ignored{};
+    if (!VirtualProtectEx(process, address, sizeof(float), original, &ignored)) win_error("Failed to restore radius protection");
+    address = nullptr;
+  }
+  ~WritableRadius() {
+    DWORD ignored{};
+    if (address && !VirtualProtectEx(process, address, sizeof(float), original, &ignored))
+      std::cerr << "Failed to restore radius protection: " << GetLastError() << '\n';
+  }
+};
+
+struct Radius {
+  float *address;
+  float original;
+  float previous;
+};
+
+constexpr float disabled_radius = 0.001f;
+constexpr float small_radius = 4.f;
+
+float target_radius(CornerMode mode, float original) {
+  if (mode == CornerMode::Disabled) return disabled_radius;
+  if (mode == CornerMode::Small) return small_radius;
+  return original;
+}
+
+void set_radii(HANDLE process, uintptr_t base, CornerMode mode) {
+  ModuleGuard module{LoadLibraryExW(L"udwm.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBRARY_SEARCH_SYSTEM32)};
+  if (!module) win_error("Failed to map udwm.dll locally");
+  std::vector<Radius> radii;
+  for (auto &original : rounding_section(module.get())) {
+    if (original != small_radius && original != 8.f) continue;
+    auto offset = reinterpret_cast<uintptr_t>(&original) - reinterpret_cast<uintptr_t>(module.get());
+    auto address = reinterpret_cast<float *>(base + offset);
+    auto previous = read_value(process, address);
+    if (previous != original && previous != disabled_radius && previous != small_radius)
+      throw std::runtime_error("Unexpected DWM radius value. Check Windows compatibility.");
+    radii.push_back({address, original, previous});
+  }
+  if (radii.empty()) throw std::runtime_error("No rounding constants found in udwm.dll. Check Windows compatibility.");
+  if (mode == CornerMode::Toggle) {
+    bool disabled = std::ranges::all_of(radii, [](auto const &r) { return r.previous == disabled_radius; });
+    mode = disabled ? CornerMode::Default : CornerMode::Disabled;
   }
 
-  CloseHandle(token);
+  // Read every target first so a failed write can be rolled back to the exact prior state.
+  std::vector<Radius> changed;
+  changed.reserve(radii.size());
+  try {
+    for (auto const &radius : radii) {
+      auto value = target_radius(mode, radius.original);
+      if (value == radius.previous) continue;
+      verbose(std::format("Writing {} to border radius {:#x}\n", value, reinterpret_cast<uintptr_t>(radius.address)));
+      WritableRadius writable(process, radius.address);
+      changed.push_back(radius);
+      write_value(process, radius.address, value);
+      writable.restore();
+    }
+  } catch (...) {
+    for (auto const &radius : changed) {
+      try {
+        WritableRadius writable(process, radius.address);
+        write_value(process, radius.address, radius.previous);
+        writable.restore();
+      } catch (std::exception const &error) {
+        std::cerr << "Failed to roll back radius: " << error.what() << '\n';
+      }
+    }
+    throw;
+  }
+}
+
+void set_warp(HANDLE process, uintptr_t base, CornerMode mode) {
+  auto rva = locate_udwm_desktop_manager();
+  if (!rva) throw std::runtime_error("Failed to locate g_pdmInstance RVA inside udwm.dll.");
+  auto manager = read_value(process, reinterpret_cast<desktop_manager_proto *const *>(base + *rva));
+  if (!manager) throw TransientError("DWM desktop manager is not ready");
+  auto sharp = &manager->enable_sharp_corners;
+  bool disabled = mode == CornerMode::Toggle ? !read_value(process, sharp) : mode == CornerMode::Disabled;
+  write_value(process, sharp, disabled);
+}
+
+class SessionMutex {
+  HandleGuard mutex;
+  bool owned = false;
+
+ public:
+  explicit SessionMutex(wchar_t const *name) : mutex(CreateMutexW(nullptr, FALSE, name)) {
+    if (!mutex) win_error("CreateMutex");
+  }
+  bool acquire(DWORD timeout) {
+    auto result = WaitForSingleObject(mutex.get(), timeout);
+    if (result == WAIT_TIMEOUT) return false;
+    if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) win_error("Failed to wait for session mutex");
+    owned = true;
+    return true;
+  }
+  ~SessionMutex() {
+    if (owned) ReleaseMutex(mutex.get());
+  }
+};
+
+HandleGuard apply_rounded_corners(CornerMode mode, bool no_patching, bool daemon) {
+  using namespace std::chrono_literals;
+  auto deadline = std::chrono::steady_clock::now() + 5s;
+  DWORD pid{};
+  do {
+    auto window = FindWindowA("Dwm", nullptr);
+    if (window && GetWindowThreadProcessId(window, &pid) && pid) break;
+    if (daemon || std::chrono::steady_clock::now() >= deadline) throw TransientError("Failed to find dwm process.");
+    std::this_thread::sleep_for(250ms);
+  } while (true);
+
+  // One-shot invocations can overlap a daemon re-applying after restart.
+  SessionMutex update(L"Local\\Win11ToggleRoundedCorners.Apply");
+  if (!update.acquire(5000)) throw TransientError("Timed out waiting for another corner update");
+  DWORD access = PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE;
+  if (daemon) access |= SYNCHRONIZE;
+  HandleGuard process{OpenProcess(access, FALSE, pid)};
+  if (!process) win_error("Failed to open dwm.exe process");
+  verbose(std::format("Found dwm.exe process, pid: {}.\n", pid));
+  try {
+    auto base = find_module_base(pid);
+    if (no_patching) set_warp(process.get(), base, mode);
+    else set_radii(process.get(), base, mode);
+  } catch (std::exception const &) {
+    if (daemon && WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0)
+      throw TransientError("DWM exited while applying the preference");
+    throw;
+  }
+  return process;
+}
+
+// Serialize commands, including the interval between stopping one mode and publishing its replacement.
+bool start_or_stop(SessionMutex &owner, HandleGuard &stop, HandleGuard &mode_marker, CornerMode mode, bool warp, bool stopping) {
+  SessionMutex command(L"Local\\Win11ToggleRoundedCorners.Command");
+  if (!command.acquire(15000)) throw std::runtime_error("Timed out waiting for another daemon command");
+  // Setup can also signal an installed daemon in another logged-in session.
+  DWORD session{};
+  if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) win_error("Failed to identify session");
+  auto stop_name = std::format(L"Global\\Win11ToggleRoundedCorners.Stop.{}", session);
+  auto marker = std::format(L"Local\\Win11ToggleRoundedCorners.Mode.{}.{}", static_cast<int>(mode), warp);
+  if (!owner.acquire(0)) {
+    if (!stopping) {
+      HandleGuard same_mode{OpenEventW(SYNCHRONIZE, FALSE, marker.c_str())};
+      if (same_mode) return false;
+      if (GetLastError() != ERROR_FILE_NOT_FOUND) win_error("Failed to query daemon mode");
+    }
+    HandleGuard existing{OpenEventW(EVENT_MODIFY_STATE, FALSE, stop_name.c_str())};
+    if (existing) {
+      if (!SetEvent(existing.get())) win_error("Failed to signal daemon");
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+      win_error("Failed to open daemon stop event");
+    }
+    if (!owner.acquire(10000)) throw std::runtime_error("Timed out stopping daemon");
+  }
+  if (stopping) return false;
+  stop.reset(CreateEventW(nullptr, TRUE, FALSE, stop_name.c_str()));
+  if (!stop || !ResetEvent(stop.get())) win_error("Failed to initialize daemon stop event");
+  mode_marker.reset(CreateEventW(nullptr, TRUE, FALSE, marker.c_str()));
+  if (!mode_marker) win_error("Failed to publish daemon mode");
   return true;
 }
 
-DWORD find_dwm_pid(std::chrono::milliseconds timeout) {
-  using namespace std::chrono_literals;
-  using clock = std::chrono::steady_clock;
-
-  DWORD dwm_pid{};
-  for (auto first_attempt_at = clock::now(); clock::now() - first_attempt_at < timeout; std::this_thread::sleep_for(250ms)) {
-    if (auto const dwm_hwnd = FindWindowA("Dwm", nullptr); dwm_hwnd && GetWindowThreadProcessId(dwm_hwnd, &dwm_pid)) return dwm_pid;
-  }
-  return 0;
-}
-
-// Returns whether rounded corners ended up disabled, and a live handle to dwm.exe.
-std::pair<bool, HandleGuard> apply_rounded_corners(bool should_disable, bool should_override_toggle, bool no_patching) {
-  using namespace std::string_view_literals;
-  using namespace std::chrono_literals;
-
-  auto const dwm_pid = find_dwm_pid(5s);
-  if (!dwm_pid) throw std::runtime_error("Failed to find dwm process.\n");
-
-  verbose(std::format("Found dwm.exe process, pid: {}.\n", dwm_pid));
-
-  HandleGuard dwm_process{OpenProcess(PROCESS_ALL_ACCESS, FALSE, dwm_pid)};
-  if (!dwm_process) throw std::runtime_error(std::format("Failed to open dwm.exe process, status: {:#x}!", GetLastError()));
-
-  verbose(std::format("Opened process handle {:#x} to dwm.exe.\n", reinterpret_cast<uint64_t>(dwm_process.get())));
-
-  auto const dwm_base = find_module_base(dwm_pid, std::string_view{"udwm.dll"});
-  if (!dwm_base) throw std::runtime_error("Failed to find udwm.dll module inside dwm.exe process!");
-
-  verbose(std::format("Found udwm.dll mapped at {:#x}.\n", dwm_base.value()));
-
-  constexpr std::array boolean_values{"enabled"sv, "disabled"sv};
-
-  if (no_patching) {
-    // non-patching method: forces DWM to use WARP adapter
-    auto const desktop_manager_rva = locate_udwm_desktop_manager();
-    if (!desktop_manager_rva) throw std::runtime_error("Failed to locate g_pdmInstance RVA inside udwm.dll.");
-
-    verbose(std::format("Found g_pdmInstance at RVA {:#x}.\n", desktop_manager_rva.value()));
-
-    auto desktop_manager_ptr = reinterpret_cast<void const *>(dwm_base.value() + desktop_manager_rva.value());
-    uint64_t desktop_manager_inst{};
-    SIZE_T out_size{};
-    if (!ReadProcessMemory(dwm_process.get(), desktop_manager_ptr, &desktop_manager_inst, sizeof(void *), &out_size) || !desktop_manager_inst)
-      throw std::runtime_error(std::format("Failed to read value of g_pdmInstance from dwm.exe , status: {:#x}.\n", GetLastError()));
-
-    auto desktop_manager = reinterpret_cast<desktop_manager_proto *>(desktop_manager_inst);
-    verbose(std::format("  g_pdmInstance = (CDesktopManager *){:#x};\n\n", desktop_manager_inst));
-
-    if (!should_override_toggle) {
-      out_size = {};
-      if (!ReadProcessMemory(dwm_process.get(), &desktop_manager->enable_sharp_corners, &should_disable, 1, &out_size) || out_size != 1)
-        throw std::runtime_error(std::format("Failed to read 'enable_sharp_corners' from dwm.exe, status: {:#x}.\n", GetLastError()));
-
-      verbose(std::format("Rounded corners were '{}', they are now being {}...\n", boolean_values[should_disable],
-                          boolean_values[(!should_disable)]));
-      should_disable ^= true;
-    } else {
-      verbose(std::format("Your rounded corners are being {}...\n", boolean_values[should_disable]));
+void run_daemon(CornerMode mode, bool warp, HANDLE stop) {
+  DWORD delay = 1000;
+  for (;;) {
+    HandleGuard process;
+    try {
+      process = apply_rounded_corners(mode, warp, true);
+    } catch (TransientError const &error) {
+      std::cerr << error.what() << " Retrying in " << delay / 1000 << "s.\n";
+      auto result = WaitForSingleObject(stop, delay);
+      if (result == WAIT_OBJECT_0) return;
+      if (result != WAIT_TIMEOUT) win_error("Failed to wait during daemon retry");
+      delay = (std::min)(delay * 2, 15000UL);
+      continue;
     }
-
-    out_size = {};
-    if (!WriteProcessMemory(dwm_process.get(), &desktop_manager->enable_sharp_corners, &should_disable, 1, &out_size) || out_size != 1)
-      throw std::runtime_error(std::format("Failed to write 'enable_sharp_corners' to dwm.exe, status: {:#x}.\n", GetLastError()));
-  } else {
-    // .rdata method: writes to floats related to rounding
-    ModuleGuard udwm_dll{LoadLibraryExA("udwm.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES)};
-    if (!udwm_dll) throw std::runtime_error(std::format("Failed to map udwm.dll locally, status: {:#x}.\n", GetLastError()));
-
-    for (auto [original, ptr] : get_section<float>(udwm_dll.get(), ".rdata") | std::views::filter([](auto const &flt) {
-                                  return flt == 4.f || flt == 8.f;
-                                }) | std::views::transform([udwm = udwm_dll.get(), base = dwm_base.value()](float &flt) {
-                                  auto rva = reinterpret_cast<uint8_t *>(&flt) - reinterpret_cast<uint8_t *>(udwm);
-                                  auto rebased = reinterpret_cast<float *>(base + rva);
-                                  return std::make_tuple(flt, rebased);
-                                })) {
-      constexpr auto kNearZeroRadius = 0.001f;
-      float value{};
-      SIZE_T out_size{};
-
-      if (!ReadProcessMemory(dwm_process.get(), ptr, &value, sizeof(float), &out_size) || out_size != sizeof(float))
-        throw std::runtime_error(std::format("Failed to read rounding float from dwm.exe, status: {:#x}.\n", GetLastError()));
-
-      auto const is_disabled = value == kNearZeroRadius;
-      if (!should_override_toggle) should_disable = !is_disabled;
-
-      auto const new_border_radius = should_disable ? kNearZeroRadius : original;
-      verbose(std::format("Writing {} to border radius {:#x}\n", new_border_radius, reinterpret_cast<ZyanU64>(ptr)));
-
-      DWORD old_protect{};
-      if (!VirtualProtectEx(dwm_process.get(), ptr, sizeof(float), PAGE_READWRITE, &old_protect))
-        throw std::runtime_error(std::format("Failed to unprotect memory, last error: {}.\n", GetLastError()));
-
-      out_size = {};
-      if (!WriteProcessMemory(dwm_process.get(), ptr, &new_border_radius, sizeof(float), &out_size) || out_size != sizeof(float))
-        throw std::runtime_error(std::format("Failed to write new border radius to dwm.exe, last error: {}.\n", GetLastError()));
-
-      if (!VirtualProtectEx(dwm_process.get(), ptr, sizeof(float), old_protect, &old_protect))
-        throw std::runtime_error(std::format("Failed to protect memory, last error: {}.\n", GetLastError()));
-    }
+    delay = 1000;
+    verbose("Daemon mode: waiting for dwm.exe to restart...\n");
+    HANDLE handles[]{stop, process.get()};
+    auto result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    if (result == WAIT_OBJECT_0) return;
+    if (result != WAIT_OBJECT_0 + 1) win_error("Failed to wait for DWM restart");
   }
-
-  return {should_disable, std::move(dwm_process)};
 }
 
 int main() try {
   using namespace std::string_view_literals;
-  using namespace std::chrono_literals;
-
-  ProgramOptions const options{Option{L"no-patching"sv,
-                                      L"Force DWM to use WARP adapter instead of patching .rdata section. This is used as a "
-                                      "fallback method by default in case the .rdata method fails."sv},
-                               Option{L"verbose"sv, L"Enables verbose output."sv},
-                               Option{L"disable"sv, L"Always disables rounded corners. Has precedence over --enable."sv},
-                               Option{L"enable"sv, L"Always enables rounded corners."sv},
-                               Option{L"daemon"sv,
-                                      L"Stay running and re-apply after dwm.exe restarts. Defaults to --disable when neither "
-                                      L"--enable nor --disable is set."sv}};
-
+  ProgramOptions const options{
+      Option{L"no-patching"sv, L"Use the WARP method explicitly. Incompatible with --small."sv},
+      Option{L"verbose"sv, L"Enable verbose output."sv},
+      Option{L"disable"sv, L"Disable rounded corners. Takes precedence over --small and --enable."sv},
+      Option{L"small"sv, L"Use small rounded corners. Takes precedence over --enable."sv},
+      Option{L"enable"sv, L"Restore default rounded corners."sv},
+      Option{L"daemon"sv, L"Re-apply after DWM restarts. Defaults to --disable."sv},
+      Option{L"stop"sv, L"Stop this session's daemon without changing corner style."sv}};
   if (options[L"help"sv].value) return 0;
-
   set_verbose(options[L"verbose"sv].value);
+  bool daemon = options[L"daemon"sv].value;
+  bool stopping = options[L"stop"sv].value;
+  bool warp = options[L"no-patching"sv].value;
+  CornerMode mode = CornerMode::Toggle;
+  if (options[L"disable"sv].value) mode = CornerMode::Disabled;
+  else if (options[L"small"sv].value) mode = CornerMode::Small;
+  else if (options[L"enable"sv].value) mode = CornerMode::Default;
+  else if (daemon) mode = CornerMode::Disabled;
 
-  auto should_disable = options[L"disable"sv].value;
-  auto should_override_toggle = should_disable || options[L"enable"sv].value;
-  auto const daemon = options[L"daemon"sv].value;
-  auto const no_patching = options[L"no-patching"sv].value;
+  if (stopping && (daemon || warp || mode != CornerMode::Toggle))
+    throw std::invalid_argument("--stop can only be combined with --verbose");
+  if (warp && options[L"small"sv].value) throw std::invalid_argument("--small cannot be combined with --no-patching");
 
-  // Daemon mode must persist a concrete preference across DWM restarts.
-  if (daemon && !should_override_toggle) {
-    should_disable = true;
-    should_override_toggle = true;
+  if (!stopping) enable_debug_privilege();
+  if (daemon || stopping) {
+    SessionMutex owner(L"Local\\Win11ToggleRoundedCorners.Owner");
+    HandleGuard stop, mode_marker;
+    if (start_or_stop(owner, stop, mode_marker, mode, warp, stopping)) run_daemon(mode, warp, stop.get());
+  } else {
+    apply_rounded_corners(mode, warp, false);
+    std::cout << "Rounded corner preference applied.\n";
   }
-
-  if (!enable_privilege(SE_DEBUG_NAME))
-    throw std::runtime_error(std::format("Failed to enable '{}', make sure you are running as admin.", SE_DEBUG_NAME));
-
-  for (;;) {
-    auto [disabled, dwm_process] = apply_rounded_corners(should_disable, should_override_toggle, no_patching);
-
-    if (disabled)
-      std::cout << "Your Windows 11 experience is now enhanced!\n";
-    else
-      std::cout << "Your Windows 11 experience is now dehanced!\n";
-
-    if (!daemon) return 0;
-
-    std::cout << "Daemon mode: waiting for dwm.exe to restart...\n";
-    WaitForSingleObject(dwm_process.get(), INFINITE);
-    dwm_process.reset();
-    verbose("dwm.exe exited; looking for a replacement process...\n");
-  }
-} catch (std::exception const &e) {
-  std::cerr << e.what() << '\n';
+  return 0;
+} catch (std::exception const &error) {
+  std::cerr << error.what() << '\n';
   return 1;
 }
