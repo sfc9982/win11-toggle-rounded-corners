@@ -5,6 +5,7 @@
 #include <cstring>
 #include <format>
 #include <iostream>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -62,9 +63,9 @@ Options parse_options(int argc, char **argv) {
 #ifndef ENABLE_WARP
     if (arg == "no-patching") throw std::invalid_argument("--no-patching requires a build with ENABLE_WARP=ON");
 #endif
-    for (auto const &flag : flags) {
-      if (flag.name == arg) flag.selected = true;
-    }
+    auto flag = std::ranges::find(flags, arg, &Flag::name);
+    if (flag == std::end(flags)) throw std::invalid_argument(std::format("Unknown option: {}", argv[i]));
+    flag->selected = true;
   }
   if (options.help) {
     std::string_view program = argv[0];

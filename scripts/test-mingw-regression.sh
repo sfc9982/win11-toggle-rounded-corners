@@ -151,6 +151,8 @@ wine_stop_conflict="$(wine "$installed_exe" --stop --daemon 2>&1)"
 stop_conflict_exit=$?
 wine_stop="$(wine "$installed_exe" --stop --verbose 2>&1)"
 stop_exit=$?
+wine_typo="$(wine "$installed_exe" --disbale 2>&1)"
+typo_exit=$?
 set -e
 version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build_dir/CMakeCache.txt")"
 if [[ -n "$version" && $wine_help == *"Win11 Toggle Rounded Corners v$version"* ]] \
@@ -176,6 +178,11 @@ if [[ $conflict_exit -eq 1 && $wine_conflict == *'--small cannot be combined wit
   ok "Incompatible options fail before accessing DWM"
 else
   die "Unexpected conflict handling: $wine_conflict / $wine_stop_conflict"
+fi
+if [[ $typo_exit -eq 1 && $wine_typo == *'Unknown option: --disbale'* ]]; then
+  ok "Misspelled options fail before toggling corners"
+else
+  die "Unexpected unknown option response: $wine_typo"
 fi
 if [[ $stop_exit -eq 0 ]]; then
   ok "Stopping an absent daemon succeeds"

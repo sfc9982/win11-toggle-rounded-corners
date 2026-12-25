@@ -22,7 +22,7 @@ With no arguments the utility toggles between disabled and default corners. `--s
 
 `--stop` stops the daemon in the current session and leaves the current appearance and logon task in place. It succeeds even when no daemon is running. Only `--verbose` may accompany it.
 
-In builds with WARP support, `--no-patching` explicitly selects the WARP method for disabling or restoring corners. It is incompatible with `--small`. Use `--help` for the full option list.
+In builds with WARP support, `--no-patching` explicitly selects the WARP method for disabling or restoring corners. It is incompatible with `--small`. Unknown options fail before any DWM access. Use `--help` for the full option list.
 
 ## Installer
 
